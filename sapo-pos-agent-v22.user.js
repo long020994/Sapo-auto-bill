@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Sapo POS - Agent theo target (v22.9)
+// @name         Sapo POS - Agent theo target (v22.10)
 // @namespace    http://tampermonkey.net/
-// @version      22.9.0
+// @version      22.10.0
 // @description  Lập giỏ tự nhiên theo target, mỗi mã dưới 5 món, kiểm tra lại trước khi thanh toán.
 // @author       You
 // @match        *://*.mysapo.net/admin/pos*
@@ -15,7 +15,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '22.9.0';
+    const VERSION = '22.10.0';
     const STORAGE = {
         running: 'sapo_is_running_v22',
         queue: 'sapo_auto_queue_v22',
@@ -25,13 +25,15 @@
         // để không tạo trùng hóa đơn sau khi reload hoặc lỗi.
         pending: 'sapo_pending_checkout_v22',
         // Khóa giữa các tab: chỉ một tab POS được chạy hàng đợi.
-        lock: 'sapo_run_lock_v22'
+        lock: 'sapo_run_lock_v22',
+        // Target không lập được giỏ: bỏ qua để chạy tiếp, lưu lại để xử lý sau.
+        failed: 'sapo_failed_targets_v22'
     };
     const CFG = {
         // Quy tắc planning: mọi dòng hàng phải có quantity 1..4 (luôn dưới 5).
         maxQty: 4,
         maxTarget: 5000000,
-        maxQueue: 100,
+        maxQueue: 500,
         maxScaledTarget: 200000,
         cacheMs: 30 * 60 * 1000,
         pageSize: 250,
@@ -108,6 +110,20 @@
     }
     function clearPending() { localStorage.removeItem(STORAGE.pending); }
 
+    // Lỗi xảy ra TRƯỚC khi đụng vào giỏ hàng (lập kế hoạch thất bại). Agent
+    // chuyển target sang danh sách lỗi và chạy tiếp target sau, thay vì dừng cả lượt.
+    // Mọi lỗi khác (giỏ hàng, thanh toán) vẫn dừng như cũ vì có thể làm hỏng hóa đơn sau.
+    class SkipTargetError extends Error {}
+
+    function getFailed() {
+        const failed = readJson(STORAGE.failed, []);
+        return Array.isArray(failed) ? failed.filter(x => x && Number.isFinite(x.target)) : [];
+    }
+    function setFailed(list) { localStorage.setItem(STORAGE.failed, JSON.stringify(list)); }
+    function addFailed(target, reason) { setFailed([...getFailed(), { target, reason, at: Date.now() }]); }
+    // Định dạng nghìn đồng giống ô nhập: 45000 -> "45", 45500 -> "45.5".
+    function toThousandsText(value) { return String(Math.round(value) / 1000); }
+
     function readLock() {
         const lock = readJson(STORAGE.lock, null);
         return lock && typeof lock.tabId === 'string' && Number.isFinite(lock.at) ? lock : null;
@@ -166,6 +182,24 @@
         const queue = getQueue();
         const running = isRunning();
         const pending = getPending();
+        const failed = getFailed();
+        const escapeHtml = value => String(value).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+        // Chỉ cho đưa lại vào hàng đợi khi không có vòng chạy nào: đổi hàng đợi
+        // giữa chừng sẽ làm vòng chạy không nhận ra target vừa xong.
+        const canEditQueue = !loopBusy && !lockHeldElsewhere();
+        const failedBlock = failed.length ? `
+            <div style="margin-top:8px;padding:7px;background:#fff8e1;border:1px solid #ffb300;border-radius:5px;font-size:11px">
+                <b>${failed.length} target không tạo được</b> (đã bỏ qua, chạy tiếp target sau).
+                Copy để chạy lại sau:
+                <textarea id="sapoFailedList" readonly rows="${Math.min(5, failed.length)}" style="box-sizing:border-box;width:100%;margin:5px 0;padding:5px;border:1px solid #ccc;border-radius:4px;resize:none;font-size:11px">${failed.map(x => toThousandsText(x.target)).join('\n')}</textarea>
+                <details><summary style="cursor:pointer">Lý do</summary>
+                    <div style="max-height:110px;overflow:auto">${failed.map(x => `${formatVnd(x.target)}: ${escapeHtml(x.reason)}`).join('<br>')}</div>
+                </details>
+                ${canEditQueue ? `
+                <button id="sapoFailedRetry" style="width:100%;padding:6px;margin-top:6px;border:0;border-radius:5px;color:#fff;background:#0783f2;font-weight:700;font-size:11px">ĐƯA VÀO HÀNG ĐỢI ĐỂ CHẠY LẠI</button>
+                <button id="sapoFailedClear" style="width:100%;padding:5px;margin-top:5px;border:1px solid #aaa;border-radius:5px;background:#fff;font-size:11px">XÓA DANH SÁCH LỖI</button>
+                ` : ''}
+            </div>` : '';
         panel.innerHTML = `
             <div style="font-weight:700;text-align:center;color:#0783f2;margin-bottom:9px">SAPO POS AGENT v${VERSION}</div>
             ${queue.length ? `
@@ -188,6 +222,7 @@
                 <button id="sapoStart" style="width:100%;padding:9px;border:0;border-radius:5px;color:#fff;background:#0783f2;font-weight:700">CHẠY HÀNG LOẠT</button>
                 <button id="sapoRefresh" style="width:100%;padding:6px;margin-top:6px;border:1px solid #aaa;border-radius:5px;background:#fff;font-size:11px">LÀM MỚI DỮ LIỆU SẢN PHẨM</button>
             `}
+            ${failedBlock}
             <div id="sapoAutoStatus" style="margin-top:8px;font-size:11px;text-align:center;font-weight:700"></div>`;
 
         panel.querySelector('#sapoStart')?.addEventListener('click', () => {
@@ -198,7 +233,19 @@
             if (amounts.length > CFG.maxQueue) return alert(`Chỉ được chạy tối đa ${CFG.maxQueue} hóa đơn mỗi lần.`);
             const unsafe = amounts.find(value => !Number.isSafeInteger(value) || value > CFG.maxTarget);
             if (unsafe) return alert(`Target tối đa là ${formatVnd(CFG.maxTarget)}. Danh sách chưa được chạy.`);
+            // Danh sách mới: xóa lỗi của lần trước để không lẫn giữa các ngày.
+            setFailed([]);
             setQueue(amounts); setRunning(true); renderUI(); startBulkLoop();
+        });
+        panel.querySelector('#sapoFailedRetry')?.addEventListener('click', () => {
+            if (loopBusy || lockHeldElsewhere()) return;
+            const retry = getFailed().map(x => Math.round(x.target));
+            setQueue([...getQueue(), ...retry].slice(0, CFG.maxQueue));
+            setFailed([]); setRunning(false); renderUI();
+            updateStatus(`Đã đưa ${retry.length} target vào hàng đợi. Bấm TIẾP TỤC để chạy.`);
+        });
+        panel.querySelector('#sapoFailedClear')?.addEventListener('click', () => {
+            setFailed([]); renderUI(); updateStatus('Đã xóa danh sách lỗi.');
         });
         panel.querySelector('#sapoToggle')?.addEventListener('click', () => {
             setRunning(!isRunning()); renderUI(); if (isRunning()) startBulkLoop();
@@ -1058,17 +1105,17 @@
 
     async function processTarget(target) {
         if (!Number.isSafeInteger(target) || target <= 0 || target > CFG.maxTarget) {
-            throw new Error(`Target không an toàn. Giá trị tối đa là ${formatVnd(CFG.maxTarget)}.`);
+            throw new SkipTargetError(`Target không an toàn. Giá trị tối đa là ${formatVnd(CFG.maxTarget)}.`);
         }
 
         // Lập và khóa kế hoạch trước khi đụng vào giỏ hàng.
         const products = await fetchLatestProducts();
         const selected = await selectProducts(products, target);
-        if (!selected) throw new Error(`Không tìm được tổ hợp đúng ${formatVnd(target)} với giới hạn ${CFG.maxQty}/món.`);
+        if (!selected) throw new SkipTargetError(`Không tìm được tổ hợp đúng ${formatVnd(target)} với giới hạn ${CFG.maxQty}/món.`);
         const planned = selected.reduce((sum, x) => sum + x.salePrice * x.qty, 0);
-        if (planned !== target) throw new Error(`Lỗi nội bộ: tổ hợp ${formatVnd(planned)} khác target.`);
+        if (planned !== target) throw new SkipTargetError(`Lỗi nội bộ: tổ hợp ${formatVnd(planned)} khác target.`);
         if (selected.some(x => !Number.isInteger(x.qty) || x.qty < 1 || x.qty >= 5)) {
-            throw new Error('Kế hoạch bị từ chối vì có mặt hàng không nằm trong khoảng 1–4.');
+            throw new SkipTargetError('Kế hoạch bị từ chối vì có mặt hàng không nằm trong khoảng 1–4.');
         }
         const largestQty = Math.max(...selected.map(x => x.qty));
         const singleQtyLines = selected.filter(x => x.qty === 1).length;
@@ -1120,6 +1167,17 @@
                     renderUI(); await sleep(1200);
                 } catch (error) {
                     console.error('[Sapo Agent]', error);
+                    if (error instanceof SkipTargetError) {
+                        // Chưa đụng vào giỏ hàng: an toàn để ghi lỗi rồi chạy target tiếp theo.
+                        const latest = getQueue();
+                        if (latest.length === queueLength && Math.round(parseApiNumber(latest[0])) === target) latest.shift();
+                        setQueue(latest);
+                        addFailed(target, error.message);
+                        renderUI();
+                        updateStatus(`Bỏ qua ${formatVnd(target)}: ${error.message}`, true);
+                        await sleep(800);
+                        continue;
+                    }
                     setRunning(false);
                     const pending = getPending();
                     const advice = pending
@@ -1131,11 +1189,23 @@
                     break;
                 }
             }
-            if (!getQueue().length) { setRunning(false); clearPending(); renderUI(); updateStatus('Đã xử lý hết danh sách.'); }
+            if (!getQueue().length) {
+                setRunning(false); clearPending(); renderUI();
+                const failedCount = getFailed().length;
+                updateStatus(failedCount
+                    ? `Đã xử lý hết danh sách; ${failedCount} target không tạo được (xem bên trên).`
+                    : 'Đã xử lý hết danh sách.', failedCount > 0);
+            }
         } finally {
             clearInterval(lockTimer); lockTimer = null;
             releaseLock();
             loopBusy = false;
+            // Vẽ lại để hiện các nút chỉ dùng được khi không chạy, giữ nguyên dòng trạng thái.
+            const status = document.getElementById('sapoAutoStatus');
+            const text = status?.textContent || '';
+            const isError = status?.style.color === 'rgb(198, 40, 40)';
+            renderUI();
+            if (text) updateStatus(text, isError);
         }
     }
 
