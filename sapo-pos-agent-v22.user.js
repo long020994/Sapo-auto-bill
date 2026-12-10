@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Sapo POS - Agent theo target (v22.8)
+// @name         Sapo POS - Agent theo target (v22.9)
 // @namespace    http://tampermonkey.net/
-// @version      22.8.0
+// @version      22.9.0
 // @description  Lập giỏ tự nhiên theo target, mỗi mã dưới 5 món, kiểm tra lại trước khi thanh toán.
 // @author       You
 // @match        *://*.mysapo.net/admin/pos*
@@ -15,12 +15,17 @@
 (function () {
     'use strict';
 
-    const VERSION = '22.8.0';
+    const VERSION = '22.9.0';
     const STORAGE = {
         running: 'sapo_is_running_v22',
         queue: 'sapo_auto_queue_v22',
         products: 'sapo_pos_products_cache_v22',
-        history: 'sapo_auto_history_v22'
+        history: 'sapo_auto_history_v22',
+        // Đánh dấu đã bấm Hoàn tất nhưng chưa xác nhận xong: chặn chạy lại
+        // để không tạo trùng hóa đơn sau khi reload hoặc lỗi.
+        pending: 'sapo_pending_checkout_v22',
+        // Khóa giữa các tab: chỉ một tab POS được chạy hàng đợi.
+        lock: 'sapo_run_lock_v22'
     };
     const CFG = {
         // Quy tắc planning: mọi dòng hàng phải có quantity 1..4 (luôn dưới 5).
@@ -38,10 +43,19 @@
         waitSuggestionMs: 8000,
         waitCartMs: 9000,
         verifyTolerance: 0,
-        autoCheckout: true
+        autoCheckout: true,
+        // Tab chạy nền có thể bị Chrome giảm timer xuống 1 lần/phút, nên TTL
+        // phải dài hơn mức đó để tab khác không cướp khóa khi tab này còn chạy.
+        lockTtlMs: 90 * 1000,
+        lockRenewMs: 5000,
+        fetchRetries: 3
     };
 
+    const TAB_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    let lockTimer = null;
     let loopBusy = false;
+    // true từ lúc bấm Hoàn tất đến khi bước thanh toán kết thúc (thành công hoặc lỗi).
+    let checkoutInFlight = false;
     let cachedCartTotalLabel = null;
     const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     const yieldToBrowser = () => globalThis.scheduler?.yield ? globalThis.scheduler.yield() : sleep(0);
@@ -85,6 +99,35 @@
     function isRunning() { return localStorage.getItem(STORAGE.running) === 'true'; }
     function setRunning(value) { localStorage.setItem(STORAGE.running, value ? 'true' : 'false'); }
 
+    function getPending() {
+        const pending = readJson(STORAGE.pending, null);
+        return pending && Number.isSafeInteger(pending.target) ? pending : null;
+    }
+    function setPending(target) {
+        localStorage.setItem(STORAGE.pending, JSON.stringify({ target, queueLength: getQueue().length, at: Date.now() }));
+    }
+    function clearPending() { localStorage.removeItem(STORAGE.pending); }
+
+    function readLock() {
+        const lock = readJson(STORAGE.lock, null);
+        return lock && typeof lock.tabId === 'string' && Number.isFinite(lock.at) ? lock : null;
+    }
+    function ownsLock() { return readLock()?.tabId === TAB_ID; }
+    function lockHeldElsewhere() {
+        const lock = readLock();
+        return Boolean(lock && lock.tabId !== TAB_ID && Date.now() - lock.at < CFG.lockTtlMs);
+    }
+    function writeLock() { localStorage.setItem(STORAGE.lock, JSON.stringify({ tabId: TAB_ID, at: Date.now() })); }
+    function renewLock() { if (ownsLock()) writeLock(); }
+    function releaseLock() { if (ownsLock()) localStorage.removeItem(STORAGE.lock); }
+    async function tryAcquireLock() {
+        if (lockHeldElsewhere()) return false;
+        writeLock();
+        // Hai tab cùng ghi gần như đồng thời: chờ một chút rồi xem ai thắng.
+        await sleep(200 + Math.random() * 300);
+        return ownsLock();
+    }
+
     function sanitizeStoredQueue() {
         const raw = readJson(STORAGE.queue, []);
         if (!Array.isArray(raw)) {
@@ -122,6 +165,7 @@
         }
         const queue = getQueue();
         const running = isRunning();
+        const pending = getPending();
         panel.innerHTML = `
             <div style="font-weight:700;text-align:center;color:#0783f2;margin-bottom:9px">SAPO POS AGENT v${VERSION}</div>
             ${queue.length ? `
@@ -129,7 +173,14 @@
                     ${running ? 'Đang chạy' : 'Đang tạm dừng'} · Còn ${queue.length} hóa đơn<br>
                     Target kế tiếp: <b>${formatVnd(queue[0])}</b>
                 </div>
-                <button id="sapoToggle" style="width:100%;padding:8px;border:0;border-radius:5px;color:#fff;background:${running ? '#ef6c00' : '#2e7d32'};font-weight:700">${running ? 'TẠM DỪNG' : 'TIẾP TỤC'}</button>
+                ${pending && !checkoutInFlight && !lockHeldElsewhere() ? `
+                <div style="padding:7px;background:#ffebee;border-radius:5px;font-size:12px;margin-bottom:8px;color:#b71c1c">
+                    Agent đã bấm <b>Hoàn tất</b> cho hóa đơn <b>${formatVnd(pending.target)}</b> nhưng chưa xác nhận xong.
+                    Hãy kiểm tra danh sách đơn hàng trên Sapo rồi chọn:
+                </div>
+                <button id="sapoPendingDone" style="width:100%;padding:8px;border:0;border-radius:5px;color:#fff;background:#2e7d32;font-weight:700;font-size:11px">ĐÃ CÓ HÓA ĐƠN – BỎ TARGET NÀY</button>
+                <button id="sapoPendingRetry" style="width:100%;padding:8px;margin-top:6px;border:0;border-radius:5px;color:#fff;background:#ef6c00;font-weight:700;font-size:11px">CHƯA CÓ – GIỮ LẠI ĐỂ CHẠY LẠI</button>
+                ` : `<button id="sapoToggle" style="width:100%;padding:8px;border:0;border-radius:5px;color:#fff;background:${running ? '#ef6c00' : '#2e7d32'};font-weight:700">${running ? 'TẠM DỪNG' : 'TIẾP TỤC'}</button>`}
                 <button id="sapoCancel" style="width:100%;padding:7px;margin-top:6px;border:0;border-radius:5px;color:#fff;background:#c62828;font-weight:700">HỦY DANH SÁCH</button>
             ` : `
                 <label style="font-size:11px;font-weight:700;color:#555">Mỗi dòng là nghìn đồng (150 = 150.000đ)</label>
@@ -153,7 +204,22 @@
             setRunning(!isRunning()); renderUI(); if (isRunning()) startBulkLoop();
         });
         panel.querySelector('#sapoCancel')?.addEventListener('click', () => {
-            setRunning(false); setQueue([]); renderUI(); updateStatus('Đã hủy danh sách.');
+            setRunning(false); setQueue([]); clearPending(); renderUI(); updateStatus('Đã hủy danh sách.');
+        });
+        panel.querySelector('#sapoPendingDone')?.addEventListener('click', () => {
+            const current = getPending();
+            const latest = getQueue();
+            // Chỉ bỏ target nếu hàng đợi vẫn đúng như lúc bấm Hoàn tất (chưa bị shift).
+            if (current && latest.length === current.queueLength && Math.round(parseApiNumber(latest[0])) === current.target) {
+                latest.shift(); setQueue(latest);
+            }
+            clearPending();
+            // Tồn kho đã đổi vì hóa đơn vừa tạo: buộc tải lại sản phẩm.
+            localStorage.removeItem(STORAGE.products);
+            renderUI(); updateStatus('Đã bỏ target vừa hoàn tất. Bấm TIẾP TỤC để chạy tiếp.');
+        });
+        panel.querySelector('#sapoPendingRetry')?.addEventListener('click', () => {
+            clearPending(); renderUI(); updateStatus('Giữ lại target. Bấm TIẾP TỤC để chạy lại.');
         });
         panel.querySelector('#sapoRefresh')?.addEventListener('click', () => {
             localStorage.removeItem(STORAGE.products); updateStatus('Đã xóa cache sản phẩm.');
@@ -189,8 +255,26 @@
             query: sku || name,
             salePrice,
             costPrice,
-            inventory
+            inventory,
+            // API không trả tồn kho thì không biết thật: không trừ dần trong cache.
+            inventoryKnown: inventoryRaw != null
         };
+    }
+
+    // Trừ số lượng vừa bán vào cache để các hóa đơn sau trong cùng một lượt
+    // chạy không bán lại hàng đã hết (cache sống tới 30 phút).
+    function consumeCachedInventory(soldItems) {
+        const cache = readJson(STORAGE.products, null);
+        if (!cache || !Array.isArray(cache.items)) return;
+        const sold = new Map();
+        for (const item of soldItems) sold.set(item.key, (sold.get(item.key) || 0) + item.qty);
+        cache.items = cache.items
+            .map(p => sold.has(p.key) && p.inventoryKnown !== false
+                ? { ...p, inventory: Math.max(0, Math.floor(parseApiNumber(p.inventory)) - sold.get(p.key)) }
+                : p)
+            .filter(p => p.inventory == null || parseApiNumber(p.inventory) > 0);
+        try { localStorage.setItem(STORAGE.products, JSON.stringify(cache)); }
+        catch (error) { console.warn('[Sapo Agent] Không cập nhật được tồn kho trong cache', error); }
     }
 
     async function fetchLatestProducts(force = false) {
@@ -198,7 +282,7 @@
             const cache = readJson(STORAGE.products, null);
             if (cache?.savedAt && Date.now() - cache.savedAt < CFG.cacheMs && Array.isArray(cache.items)) {
                 const items = cache.items.map(p => ({ ...p, salePrice: Math.round(parseApiNumber(p.salePrice)), costPrice: Math.round(parseApiNumber(p.costPrice)) }))
-                    .filter(p => p.key && p.query && p.salePrice > 0);
+                    .filter(p => p.key && p.query && p.salePrice > 0 && (p.inventory == null || parseApiNumber(p.inventory) > 0));
                 if (items.length) { updateStatus(`Đã đọc ${items.length} mã hàng từ cache.`); return items; }
             }
         }
@@ -208,12 +292,23 @@
         for (let page = 1; page <= CFG.maxPages && consecutiveEmpty < 2; page++) {
             updateStatus(`Đang tải sản phẩm, trang ${page}…`);
             const url = `/admin/products.json?limit=${CFG.pageSize}&page=${page}&order=created_at%20desc`;
-            let response;
-            try { response = await fetch(url, { credentials: 'same-origin' }); }
-            catch (error) { console.warn('[Sapo Agent] fetch failed', error); await sleep(700); continue; }
-            if (!response.ok) { console.warn('[Sapo Agent] HTTP', response.status, url); await sleep(500); continue; }
-            const data = await response.json();
-            const products = Array.isArray(data.products) ? data.products : [];
+            // Trang lỗi được thử lại; nếu vẫn lỗi thì dừng hẳn thay vì lặng lẽ bỏ
+            // qua trang đó và lưu cache thiếu hàng trong 30 phút.
+            let products = null;
+            for (let tryNo = 1; products === null; tryNo++) {
+                try {
+                    const response = await fetch(url, { credentials: 'same-origin' });
+                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                    const data = await response.json();
+                    products = Array.isArray(data.products) ? data.products : [];
+                } catch (error) {
+                    console.warn('[Sapo Agent] Tải trang sản phẩm lỗi', page, tryNo, error);
+                    if (tryNo >= CFG.fetchRetries) {
+                        throw new Error(`Không tải được trang sản phẩm ${page} (${error.message}). Chưa lưu cache để tránh thiếu hàng.`);
+                    }
+                    await sleep(700 * tryNo);
+                }
+            }
             if (!products.length) { consecutiveEmpty++; continue; }
             consecutiveEmpty = 0;
             for (const product of products) {
@@ -270,89 +365,29 @@
         shuffle(valid.filter(p => !history.has(p.key))).slice(0, 70).forEach(p => map.set(p.key, p));
         shuffle(valid).slice(attempt * 25, attempt * 25 + 70).forEach(p => map.set(p.key, p));
 
+        // Planner chia mọi giá cho ƯCLN chung (scale). Một giá lẻ như 12.999đ kéo
+        // scale xuống 1–3 và làm target lớn vượt maxScaledTarget, khiến cả lượt
+        // thất bại. Ưu tiên giá "tròn" trước (sort ổn định nên vẫn giữ thứ tự
+        // ngẫu nhiên giữa các giá tròn), và bỏ mọi sản phẩm làm scale quá nhỏ.
+        const ordered = shuffle([...map.values()])
+            .sort((a, b) => Math.min(gcd(target, b.salePrice), 1000) - Math.min(gcd(target, a.salePrice), 1000));
+        let scale = target;
+
         // Nhiều SKU có cùng giá tạo ra trạng thái DP giống hệt nhau. Chỉ giữ
         // tối đa 6 SKU/mức giá trong mỗi attempt để giảm mạnh CPU và bộ nhớ.
         const perPrice = new Map();
         const balanced = [];
-        for (const product of shuffle([...map.values()])) {
+        for (const product of ordered) {
+            const nextScale = gcd(scale, product.salePrice);
+            if (target / nextScale > CFG.maxScaledTarget) continue;
             const count = perPrice.get(product.salePrice) || 0;
             if (count >= 6) continue;
+            scale = nextScale;
             perPrice.set(product.salePrice, count + 1);
             balanced.push(product);
             if (balanced.length >= CFG.candidatesPerAttempt + 40) break;
         }
         return balanced;
-    }
-
-    function exactBoundedKnapsack(products, target) {
-        if (!products.length || target <= 0) return null;
-        let scale = target;
-        for (const p of products) scale = gcd(scale, p.salePrice);
-        const targetU = Math.round(target / scale);
-        if (targetU > 350000) return exactSparseKnapsack(products, target);
-
-        const previous = new Int32Array(targetU + 1); previous.fill(-2);
-        const usedProduct = new Int32Array(targetU + 1); usedProduct.fill(-1);
-        const usedQty = new Uint8Array(targetU + 1);
-        const reached = [0]; previous[0] = -1;
-
-        for (let pi = 0; pi < products.length; pi++) {
-            const priceU = Math.round(products[pi].salePrice / scale);
-            const max = Math.min(CFG.maxQty, Math.max(0, products[pi].inventory || CFG.maxQty));
-            const before = reached.length;
-            for (let ri = 0; ri < before; ri++) {
-                const base = reached[ri];
-                for (let qty = 1; qty <= max; qty++) {
-                    const sum = base + priceU * qty;
-                    if (sum > targetU) break;
-                    if (previous[sum] !== -2) continue;
-                    previous[sum] = base; usedProduct[sum] = pi; usedQty[sum] = qty; reached.push(sum);
-                    if (sum === targetU) return reconstructDense(products, previous, usedProduct, usedQty, targetU);
-                }
-            }
-        }
-        return null;
-    }
-
-    function reconstructDense(products, previous, usedProduct, usedQty, sum) {
-        const quantities = new Map();
-        while (sum > 0) {
-            const pi = usedProduct[sum];
-            if (pi < 0) return null;
-            const p = products[pi];
-            quantities.set(p.key, (quantities.get(p.key) || 0) + usedQty[sum]);
-            sum = previous[sum];
-        }
-        const byKey = new Map(products.map(p => [p.key, p]));
-        return [...quantities].map(([key, qty]) => ({ ...byKey.get(key), qty }));
-    }
-
-    function exactSparseKnapsack(products, target) {
-        const nodes = new Map([[0, null]]);
-        let sums = [0];
-        for (let pi = 0; pi < products.length; pi++) {
-            const before = [...sums];
-            const max = Math.min(CFG.maxQty, Math.max(0, products[pi].inventory || CFG.maxQty));
-            for (const base of before) {
-                for (let qty = 1; qty <= max; qty++) {
-                    const sum = base + products[pi].salePrice * qty;
-                    if (sum > target) break;
-                    if (nodes.has(sum)) continue;
-                    nodes.set(sum, { previous: base, pi, qty }); sums.push(sum);
-                    if (sum === target) {
-                        const quantities = new Map(); let cursor = target;
-                        while (cursor > 0) {
-                            const node = nodes.get(cursor); const p = products[node.pi];
-                            quantities.set(p.key, (quantities.get(p.key) || 0) + node.qty); cursor = node.previous;
-                        }
-                        const byKey = new Map(products.map(p => [p.key, p]));
-                        return [...quantities].map(([key, q]) => ({ ...byKey.get(key), qty: q }));
-                    }
-                }
-            }
-            if (sums.length > 450000) break;
-        }
-        return null;
     }
 
     async function naturalBoundedKnapsack(products, target) {
@@ -572,26 +607,52 @@
         return [...found];
     }
 
-    function scoreProductText(text, item) {
+    // SKU phải đứng riêng: "SP1" KHÔNG được khớp "SP10" hay "SP1-A".
+    function skuPattern(sku) {
+        const value = norm(sku);
+        if (!value) return null;
+        const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`(^|[^a-z0-9_./-])${escaped}($|[^a-z0-9_./-])`);
+    }
+
+    // Kiểm tra SKU theo từng khối hiển thị thay vì toàn bộ textContent:
+    // - textContent của các ô liền nhau bị dính ("Áo thunSP1") nên không thể đòi khoảng trắng;
+    // - phần highlight ("<mark>SP1</mark>0") lại tách SKU dài thành node ngắn.
+    // Gộp node text lên tới phần tử không-inline gần nhất là đúng cái người dùng nhìn thấy.
+    function containsSku(root, sku) {
+        const pattern = skuPattern(sku);
+        if (!pattern || !root) return false;
+        const checked = new Set();
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        let node;
+        while ((node = walker.nextNode())) {
+            if (!node.nodeValue.trim()) continue;
+            let block = node.parentElement;
+            while (block && block !== root && getComputedStyle(block).display === 'inline') block = block.parentElement;
+            if (!block || checked.has(block)) continue;
+            checked.add(block);
+            if (pattern.test(norm(block.textContent))) return true;
+        }
+        return false;
+    }
+
+    function scoreProductText(el, item) {
+        const text = el.textContent || '';
         const value = norm(text);
-        const sku = norm(item.sku);
         const name = norm(item.name);
         let score = 0;
-        if (sku && new RegExp(`(^|\\s)${sku.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\s|$)`).test(value)) score += 100;
-        else if (sku && value.includes(sku)) score += 60;
+        if (item.sku && containsSku(el, item.sku)) score += 100;
         if (name && value === name) score += 45;
         else if (name && value.includes(name)) score += 20;
         if (item.salePrice && parseVndText(text) === item.salePrice) score += 15;
         return score;
     }
 
-    function scoreCartRow(text, item) {
-        const value = norm(text);
-        const sku = norm(item.sku);
+    function scoreCartRow(el, item) {
         // Trong giỏ phải khớp SKU tuyệt đối. Không dùng tên làm fallback vì
         // nhiều biến thể Sapo có cùng tên và cùng giá nhưng là mã hàng khác.
-        if (sku && !value.includes(sku)) return -100000;
-        return scoreProductText(text, item);
+        if (item.sku && !containsSku(el, item.sku)) return -100000;
+        return scoreProductText(el, item);
     }
 
     async function chooseSuggestion(item) {
@@ -600,9 +661,9 @@
         search.focus(); setNativeValue(search, ''); await sleep(80); setNativeValue(search, item.query);
         search.dispatchEvent(new KeyboardEvent('keyup', { key: item.query.slice(-1), bubbles: true }));
         const choices = await waitFor(() => {
-            const ranked = suggestionCandidates().map(el => ({ el, score: scoreProductText(el.textContent, item) }))
+            const ranked = suggestionCandidates().map(el => ({ el, score: scoreProductText(el, item) }))
                 .filter(x => x.score > 0).sort((a, b) => b.score - a.score);
-            return ranked[0]?.score >= (item.sku ? 60 : 20) ? ranked[0].el : null;
+            return ranked[0]?.score >= (item.sku ? 100 : 20) ? ranked[0].el : null;
         }, CFG.waitSuggestionMs);
         if (!choices) throw new Error(`Không thấy gợi ý khớp ${item.sku || item.name}.`);
         click(choices);
@@ -717,7 +778,7 @@
         const containers = cartContainers();
         const rank = list => list.map(el => {
             const rect = el.getBoundingClientRect();
-            const score = scoreCartRow(el.textContent, item) + (quantityControlIn(el) ? 30 : 0) - Math.min(20, rect.height / 20);
+            const score = scoreCartRow(el, item) + (quantityControlIn(el) ? 30 : 0) - Math.min(20, rect.height / 20);
             return { el, score };
         }).filter(x => x.score > 20).sort((a, b) => b.score - a.score)[0]?.el || null;
 
@@ -822,18 +883,23 @@
                 }
             }
         }
+        // null = không đọc được tổng tiền. Không trả 0 ở đây, vì 0 nghĩa là
+        // "giỏ trống" và sẽ làm các bước kiểm tra giỏ trống qua nhầm.
         const label = cachedCartTotalLabel;
-        if (!label) return 0;
+        if (!label) return null;
         const scopes = [label.parentElement, label.parentElement?.parentElement, label.nextElementSibling].filter(Boolean);
         for (const scope of scopes) {
             const rest = scope.textContent.replace(label.textContent, '');
             if (/\d/.test(rest)) return parseVndText(rest);
         }
-        return 0;
+        return null;
     }
 
     async function verifyCartTotal(expected, timeout = CFG.waitCartMs) {
-        return Boolean(await waitFor(() => Math.abs(getCartTotalUI() - expected) <= CFG.verifyTolerance, timeout, 180));
+        return Boolean(await waitFor(() => {
+            const total = getCartTotalUI();
+            return total !== null && Math.abs(total - expected) <= CFG.verifyTolerance;
+        }, timeout, 180));
     }
 
     async function addAndVerify(item, expectedTotal) {
@@ -870,7 +936,16 @@
         updateStatus('Đang làm sạch giỏ hàng…');
         for (let pass = 0; pass < 30; pass++) {
             const rows = cartContainers();
-            if (!rows.length && getCartTotalUI() === 0) return true;
+            if (!rows.length) {
+                // Không còn dòng nào nhận diện được. Chờ tổng tiền cập nhật (có thể trễ
+                // sau lần xóa cuối); không đọc được tổng thì coi như giỏ đã trống.
+                const settled = await waitFor(() => {
+                    const total = getCartTotalUI();
+                    return total === null || total === 0 ? 'empty' : null;
+                }, 1500, 150);
+                if (settled) return true;
+                throw new Error(`Giỏ còn ${formatVnd(getCartTotalUI())} nhưng agent không nhận ra dòng hàng nào để xóa (có thể là phí hoặc dòng tùy chỉnh). Hãy xóa tay rồi bấm TIẾP TỤC.`);
+            }
             const row = rows[rows.length - 1];
             const del = deleteButton(row);
             if (del) click(del);
@@ -953,18 +1028,32 @@
         }, 3000);
         if (!completeButton) throw new Error('Nút Hoàn tất đang bị vô hiệu hóa.');
 
-        updateStatus('Đang bấm Hoàn tất…');
-        click(completeButton);
+        if (!ownsLock()) throw new Error('Một tab khác đã nhận quyền chạy; dừng trước khi bấm Hoàn tất.');
+        renewLock();
+        checkoutInFlight = true;
+        try {
+            // Ghi dấu TRƯỚC khi click: nếu trang reload hoặc lỗi sau bước này, agent
+            // sẽ không tự chạy lại target này mà hỏi người dùng.
+            setPending(target);
+            updateStatus('Đang bấm Hoàn tất…');
+            click(completeButton);
 
-        const panelClosed = await waitFor(() => {
-            const button = document.querySelector('#btnCompleteOrder');
-            return !button || !isVisible(button);
-        }, 15000, 200);
-        if (!panelClosed) throw new Error('Đã click Hoàn tất nhưng bảng thanh toán chưa đóng.');
+            const panelClosed = await waitFor(() => {
+                const button = document.querySelector('#btnCompleteOrder');
+                return !button || !isVisible(button);
+            }, 15000, 200);
+            if (!panelClosed) throw new Error('Đã click Hoàn tất nhưng bảng thanh toán chưa đóng.');
 
-        const cartReset = await waitFor(() => getCartTotalUI() === 0 || cartContainers().length === 0, 10000, 250);
-        if (!cartReset) throw new Error('Bảng thanh toán đã đóng nhưng giỏ chưa được làm mới; chưa chuyển hóa đơn tiếp theo.');
-        return true;
+            const cartReset = await waitFor(() => {
+                const total = getCartTotalUI();
+                // Không có nhãn tổng tiền (null) thì chỉ tin khi giỏ không còn dòng nào.
+                return total === 0 || (total === null && cartContainers().length === 0);
+            }, 10000, 250);
+            if (!cartReset) throw new Error('Bảng thanh toán đã đóng nhưng giỏ chưa được làm mới; chưa chuyển hóa đơn tiếp theo.');
+            return true;
+        } finally {
+            checkoutInFlight = false;
+        }
     }
 
     async function processTarget(target) {
@@ -996,39 +1085,70 @@
         }
         if (!(await verifyCartTotal(target, 3500))) throw new Error(`Kiểm tra cuối thất bại: ${formatVnd(getCartTotalUI())} ≠ ${formatVnd(target)}.`);
         await executeAutoCheckout(target);
+        if (CFG.autoCheckout) consumeCachedInventory(selected);
     }
 
     async function startBulkLoop() {
         if (loopBusy) return;
+        if (getPending()) {
+            setRunning(false); renderUI();
+            updateStatus('Cần xác nhận hóa đơn đã bấm Hoàn tất trước khi chạy tiếp.', true);
+            return;
+        }
         loopBusy = true;
         try {
+            if (!(await tryAcquireLock())) {
+                updateStatus('Một tab POS khác đang chạy agent; tab này không chạy để tránh tạo trùng hóa đơn.', true);
+                return;
+            }
+            lockTimer = setInterval(renewLock, CFG.lockRenewMs);
             while (isRunning() && getQueue().length) {
+                if (!ownsLock()) { updateStatus('Một tab khác đã nhận quyền chạy; tab này dừng.', true); break; }
+                if (getPending()) { setRunning(false); renderUI(); updateStatus('Cần xác nhận hóa đơn đã bấm Hoàn tất trước khi chạy tiếp.', true); break; }
                 const queue = getQueue();
+                const queueLength = queue.length;
                 const target = Math.round(parseApiNumber(queue[0]));
                 renderUI();
                 try {
                     await processTarget(target);
                     const latest = getQueue();
-                    if (latest.length && Math.round(parseApiNumber(latest[0])) === target) latest.shift();
-                    setQueue(latest);
+                    // Chỉ shift khi hàng đợi chưa bị thay đổi trong lúc chạy.
+                    if (latest.length === queueLength && Math.round(parseApiNumber(latest[0])) === target) latest.shift();
+                    // setQueue + clearPending chạy đồng bộ liền nhau nên không thể bị reload chen giữa.
+                    setQueue(latest); clearPending();
                     updateStatus(`Hoàn tất hóa đơn ${formatVnd(target)}.`);
                     renderUI(); await sleep(1200);
                 } catch (error) {
                     console.error('[Sapo Agent]', error);
-                    setRunning(false); renderUI();
+                    setRunning(false);
+                    const pending = getPending();
+                    const advice = pending
+                        ? `CẢNH BÁO: agent ĐÃ bấm Hoàn tất cho hóa đơn ${formatVnd(pending.target)}, nên hóa đơn CÓ THỂ đã được tạo. Hãy kiểm tra danh sách đơn hàng rồi chọn trên bảng điều khiển của agent.`
+                        : 'Hóa đơn hiện tại vẫn còn trong danh sách để bạn kiểm tra rồi bấm TIẾP TỤC.';
+                    renderUI();
                     updateStatus(`TẠM DỪNG: ${error.message}`, true);
-                    alert(`Sapo Agent đã tạm dừng.\n\n${error.message}\n\nHóa đơn hiện tại vẫn còn trong danh sách để bạn kiểm tra rồi bấm TIẾP TỤC.`);
+                    alert(`Sapo Agent đã tạm dừng.\n\n${error.message}\n\n${advice}`);
                     break;
                 }
             }
-            if (!getQueue().length) { setRunning(false); renderUI(); updateStatus('Đã xử lý hết danh sách.'); }
-        } finally { loopBusy = false; }
+            if (!getQueue().length) { setRunning(false); clearPending(); renderUI(); updateStatus('Đã xử lý hết danh sách.'); }
+        } finally {
+            clearInterval(lockTimer); lockTimer = null;
+            releaseLock();
+            loopBusy = false;
+        }
     }
 
     function boot() {
         const safetyMessage = sanitizeStoredQueue();
+        if (getPending()) {
+            if (!getQueue().length) clearPending();
+            else setRunning(false);
+        }
+        window.addEventListener('pagehide', releaseLock);
         renderUI();
         if (safetyMessage) updateStatus(safetyMessage, true);
+        else if (getPending()) updateStatus('Lần chạy trước đã bấm Hoàn tất nhưng chưa xác nhận. Hãy kiểm tra đơn hàng rồi chọn.', true);
         const observer = new MutationObserver(() => { if (!document.getElementById('sapo-auto-panel')) renderUI(); });
         // Panel là con trực tiếp của body; không cần theo dõi mọi mutation của SPA.
         observer.observe(document.body, { childList: true });
