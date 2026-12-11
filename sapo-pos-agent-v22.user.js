@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Sapo POS - Agent theo target (v22.12)
+// @name         Sapo POS - Agent theo target (v22.13)
 // @namespace    http://tampermonkey.net/
-// @version      22.12.0
+// @version      22.13.0
 // @description  Lập giỏ tự nhiên theo target, mỗi mã dưới 5 món, kiểm tra lại trước khi thanh toán.
 // @author       You
 // @match        *://*.mysapo.net/admin/pos*
@@ -15,7 +15,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '22.12.0';
+    const VERSION = '22.13.0';
     const STORAGE = {
         running: 'sapo_is_running_v22',
         queue: 'sapo_auto_queue_v22',
@@ -29,7 +29,9 @@
         // Target không lập được giỏ: bỏ qua để chạy tiếp, lưu lại để xử lý sau.
         failed: 'sapo_failed_targets_v22',
         // Số đo thời gian từng bước của các hóa đơn gần nhất.
-        timing: 'sapo_timing_v22'
+        timing: 'sapo_timing_v22',
+        // Số lượng đã bán kể từ lúc tải cache sản phẩm (trừ vào tồn kho khi đọc cache).
+        sold: 'sapo_sold_since_cache_v22'
     };
     const CFG = {
         // Quy tắc planning: mọi dòng hàng phải có quantity 1..4 (luôn dưới 5).
@@ -146,15 +148,16 @@
     }
     function getTimings() {
         const list = readJson(STORAGE.timing, []);
-        return Array.isArray(list) ? list.filter(x => x && Number.isFinite(x.total)) : [];
+        // Chỉ so số đo của cùng phiên bản: mỗi bản đo các bước hơi khác nhau.
+        return Array.isArray(list) ? list.filter(x => x && Number.isFinite(x.total) && x.v === VERSION) : [];
     }
     function saveTiming() {
         if (!activeTiming) return;
-        const record = { ...activeTiming, total: msNow() - activeTiming.startedAt, at: Date.now() };
+        const record = { ...activeTiming, total: msNow() - activeTiming.startedAt, at: Date.now(), v: VERSION };
         delete record.startedAt;
         activeTiming = null;
         const sec = ms => `${((ms || 0) / 1000).toFixed(1)}s`;
-        console.log(`[Sapo Agent] Thời gian ${formatVnd(record.target)} (${record.items} món): tổng ${sec(record.total)} · lập giỏ ${sec(record.plan)} · tìm hàng ${sec(record.search)} · vào giỏ ${sec(record.row)} · số lượng ${sec(record.qty)} · kiểm tổng ${sec(record.verify)} · thanh toán ${sec(record.checkout)}`);
+        console.log(`[Sapo Agent] Thời gian ${formatVnd(record.target)} (${record.items} món): tổng ${sec(record.total)} · lập giỏ ${sec(record.plan)} · tìm hàng ${sec(record.search)} · vào giỏ ${sec(record.row)} · số lượng ${sec(record.qty)} · kiểm tổng ${sec(record.finalCheck)} · thanh toán ${sec(record.checkout)}`);
         try { localStorage.setItem(STORAGE.timing, JSON.stringify([...getTimings(), record].slice(-CFG.timingKeep))); }
         catch (_) {}
     }
@@ -167,8 +170,8 @@
         const perItem = key => (sum(key) / items / 1000).toFixed(1).replace('.', ',');
         return `<div title="Số đo của ${list.length} hóa đơn gần nhất" style="margin-top:8px;font-size:10px;color:#666;line-height:1.45">
             ⏱ ${list.length} hóa đơn gần nhất: <b>TB ${perInvoice('total')}s/hóa đơn</b> (${(items / list.length).toFixed(1).replace('.', ',')} món)<br>
-            Mỗi món: tìm hàng ${perItem('search')}s · vào giỏ ${perItem('row')}s · số lượng ${perItem('qty')}s · kiểm tổng ${perItem('verify')}s<br>
-            Mỗi hóa đơn: lập giỏ ${perInvoice('plan')}s · dọn giỏ ${perInvoice('clear')}s · thanh toán ${perInvoice('checkout')}s
+            Mỗi món: tìm hàng ${perItem('search')}s · vào giỏ ${perItem('row')}s · số lượng ${perItem('qty')}s<br>
+            Mỗi hóa đơn: lập giỏ ${perInvoice('plan')}s · dọn giỏ ${perInvoice('clear')}s · kiểm tổng ${perInvoice('finalCheck')}s · thanh toán ${perInvoice('checkout')}s
         </div>`;
     }
 
@@ -311,14 +314,14 @@
             }
             clearPending();
             // Tồn kho đã đổi vì hóa đơn vừa tạo: buộc tải lại sản phẩm.
-            localStorage.removeItem(STORAGE.products);
+            invalidateProducts();
             renderUI(); updateStatus('Đã bỏ target vừa hoàn tất. Bấm TIẾP TỤC để chạy tiếp.');
         });
         panel.querySelector('#sapoPendingRetry')?.addEventListener('click', () => {
             clearPending(); renderUI(); updateStatus('Giữ lại target. Bấm TIẾP TỤC để chạy lại.');
         });
         panel.querySelector('#sapoRefresh')?.addEventListener('click', () => {
-            localStorage.removeItem(STORAGE.products); updateStatus('Đã xóa cache sản phẩm.');
+            invalidateProducts(); updateStatus('Đã xóa cache sản phẩm.');
         });
     }
 
@@ -357,35 +360,62 @@
         };
     }
 
-    // Trừ số lượng vừa bán vào cache để các hóa đơn sau trong cùng một lượt
-    // chạy không bán lại hàng đã hết (cache sống tới 30 phút).
-    function consumeCachedInventory(soldItems) {
-        const cache = readJson(STORAGE.products, null);
-        if (!cache || !Array.isArray(cache.items)) return;
-        const sold = new Map();
-        for (const item of soldItems) sold.set(item.key, (sold.get(item.key) || 0) + item.qty);
-        cache.items = cache.items
+    // Danh sách sản phẩm giữ trong bộ nhớ giữa các hóa đơn: đọc lại ~2,4 MB từ
+    // localStorage cho mỗi hóa đơn tốn ~0,5s. localStorage chỉ dùng khi tải lại trang.
+    let memProducts = null; // { savedAt, items }
+
+    function invalidateProducts() {
+        memProducts = null;
+        localStorage.removeItem(STORAGE.products);
+        localStorage.removeItem(STORAGE.sold);
+    }
+
+    function applySold(items, sold) {
+        return items
             .map(p => sold.has(p.key) && p.inventoryKnown !== false
                 ? { ...p, inventory: Math.max(0, Math.floor(parseApiNumber(p.inventory)) - sold.get(p.key)) }
                 : p)
             .filter(p => p.inventory == null || parseApiNumber(p.inventory) > 0);
-        try { localStorage.setItem(STORAGE.products, JSON.stringify(cache)); }
-        catch (error) { console.warn('[Sapo Agent] Không cập nhật được tồn kho trong cache', error); }
+    }
+
+    // Trừ số lượng vừa bán để các hóa đơn sau trong cùng lượt chạy không bán lại
+    // hàng đã hết (cache sống tới 30 phút). Chỉ ghi một bản nhỏ "đã bán từ lúc tải
+    // cache" vào localStorage thay vì ghi lại cả cache.
+    function consumeCachedInventory(soldItems) {
+        const sold = new Map();
+        for (const item of soldItems) sold.set(item.key, (sold.get(item.key) || 0) + item.qty);
+        if (memProducts) memProducts.items = applySold(memProducts.items, sold);
+        const savedAt = memProducts?.savedAt ?? readJson(STORAGE.products, null)?.savedAt;
+        if (!savedAt) return;
+        const stored = readJson(STORAGE.sold, null);
+        const total = stored?.savedAt === savedAt && stored.sold && typeof stored.sold === 'object' ? { ...stored.sold } : {};
+        for (const [key, qty] of sold) total[key] = (total[key] || 0) + qty;
+        try { localStorage.setItem(STORAGE.sold, JSON.stringify({ savedAt, sold: total })); }
+        catch (error) { console.warn('[Sapo Agent] Không lưu được số lượng đã bán', error); }
     }
 
     // Khóa dùng để tìm hàng trên POS: SKU nếu có, không thì tên.
     function searchKey(item) { return item.sku ? `sku:${norm(item.sku)}` : `name:${norm(item.name)}`; }
 
     async function fetchLatestProducts(force = false) {
+        if (!force && memProducts && Date.now() - memProducts.savedAt < CFG.cacheMs && memProducts.items.length) {
+            return memProducts.items;
+        }
         if (!force) {
             const cache = readJson(STORAGE.products, null);
             // Cache cũ (trước v22.12) chưa có danh sách SKU trùng: tải lại.
             if (cache?.savedAt && Date.now() - cache.savedAt < CFG.cacheMs && Array.isArray(cache.items) && Array.isArray(cache.ambiguous)) {
                 const ambiguous = new Set(cache.ambiguous);
-                const items = cache.items.map(p => ({ ...p, salePrice: Math.round(parseApiNumber(p.salePrice)), costPrice: Math.round(parseApiNumber(p.costPrice)) }))
-                    .filter(p => p.key && p.query && p.salePrice > 0 && (p.inventory == null || parseApiNumber(p.inventory) > 0))
-                    .filter(p => !ambiguous.has(searchKey(p)));
-                if (items.length) { updateStatus(`Đã đọc ${items.length} mã hàng từ cache.`); return items; }
+                const stored = readJson(STORAGE.sold, null);
+                const sold = new Map(stored?.savedAt === cache.savedAt && stored.sold ? Object.entries(stored.sold) : []);
+                const items = applySold(cache.items.map(p => ({ ...p, salePrice: Math.round(parseApiNumber(p.salePrice)), costPrice: Math.round(parseApiNumber(p.costPrice)) }))
+                    .filter(p => p.key && p.query && p.salePrice > 0)
+                    .filter(p => !ambiguous.has(searchKey(p))), sold);
+                if (items.length) {
+                    memProducts = { savedAt: cache.savedAt, items };
+                    updateStatus(`Đã đọc ${items.length} mã hàng từ cache.`);
+                    return items;
+                }
             }
         }
 
@@ -438,7 +468,10 @@
             console.warn(`[Sapo Agent] Bỏ qua ${ambiguous.length} mã tìm kiếm dùng chung cho nhiều sản phẩm (POS không phân biệt được):`, ambiguous);
         }
         if (!items.length) throw new Error('API không trả về sản phẩm có giá bán hợp lệ.');
-        try { localStorage.setItem(STORAGE.products, JSON.stringify({ savedAt: Date.now(), items, ambiguous })); }
+        const savedAt = Date.now();
+        memProducts = { savedAt, items };
+        localStorage.removeItem(STORAGE.sold);
+        try { localStorage.setItem(STORAGE.products, JSON.stringify({ savedAt, items, ambiguous })); }
         catch (error) { console.warn('[Sapo Agent] Không lưu được cache', error); }
         updateStatus(`Đã tải ${items.length} mã hàng hợp lệ${ambiguous.length ? `; bỏ qua ${ambiguous.length} mã bị trùng` : ''}.`);
         return items;
@@ -1018,7 +1051,10 @@
         }, timeout));
     }
 
-    async function addAndVerify(item, expectedTotal) {
+    // Không chờ tổng tiền sau từng món (POS cần ~0,7s để tính lại). Tổng được kiểm
+    // một lần sau món cuối và lần nữa ngay trước khi thanh toán, nên giỏ sai vẫn
+    // không bao giờ được thanh toán.
+    async function addItem(item) {
         updateStatus(`Thêm ${item.sku || item.name} × ${item.qty}…`);
         if (!Number.isInteger(item.qty) || item.qty < 1 || item.qty > CFG.maxQty) {
             throw new Error(`${item.sku || item.name} có số lượng kế hoạch không hợp lệ: ${item.qty}.`);
@@ -1031,9 +1067,25 @@
         // thêm vào quantity đang có. Điều này giữ mọi dòng trong khoảng 1..4.
         const desired = item.qty;
         if (!(await timed('qty', () => setCartQuantity(row, desired)))) throw new Error(`Không đặt được số lượng ${desired} cho ${item.sku || item.name}.`);
-        if (!(await timed('verify', () => verifyCartTotal(expectedTotal)))) {
-            throw new Error(`Tổng giỏ là ${formatVnd(getCartTotalUI())}, cần ${formatVnd(expectedTotal)} sau khi thêm ${item.sku || item.name}.`);
+    }
+
+    // Khi tổng cuối không khớp: chỉ ra dòng nào sai (thiếu, sai số lượng, sai giá).
+    function describeCartMismatch(selected) {
+        const problems = [];
+        for (const item of selected) {
+            const label = item.sku || item.name;
+            const row = findCartRow(item);
+            if (!row) { problems.push(`${label}: không thấy trong giỏ`); continue; }
+            const qty = readQuantity(row);
+            if (qty !== item.qty) { problems.push(`${label}: số lượng ${qty}, cần ${item.qty}`); continue; }
+            const numbers = (row.textContent.match(/\d[\d.,]*/g) || []).map(x => Number(x.replace(/\D/g, '')));
+            if (!numbers.includes(item.salePrice * item.qty)) {
+                problems.push(`${label}: thành tiền không phải ${formatVnd(item.salePrice * item.qty)} (giá trên POS khác giá đã lập kế hoạch?)`);
+            }
         }
+        const extra = cartContainers().length - selected.length;
+        if (extra > 0) problems.push(`giỏ có thêm ${extra} dòng ngoài kế hoạch`);
+        return problems.length ? problems.join('; ') : 'không xác định được dòng sai';
     }
 
     function deleteButton(row) {
@@ -1193,13 +1245,13 @@
 
         if (!(await timed('clear', clearCartUI))) throw new Error(`Không dọn sạch được giỏ; tổng còn ${formatVnd(getCartTotalUI())}.`);
 
-        let expected = 0;
         for (const item of selected) {
             if (!isRunning()) throw new Error('Đã tạm dừng.');
-            expected += item.salePrice * item.qty;
-            await addAndVerify(item, expected);
+            await addItem(item);
         }
-        if (!(await timed('finalCheck', () => verifyCartTotal(target, 3500)))) throw new Error(`Kiểm tra cuối thất bại: ${formatVnd(getCartTotalUI())} ≠ ${formatVnd(target)}.`);
+        if (!(await timed('finalCheck', () => verifyCartTotal(target)))) {
+            throw new Error(`Tổng giỏ là ${formatVnd(getCartTotalUI())}, cần ${formatVnd(target)}. ${describeCartMismatch(selected)}.`);
+        }
         await timed('checkout', () => executeAutoCheckout(target));
         if (CFG.autoCheckout) consumeCachedInventory(selected);
         saveTiming();
