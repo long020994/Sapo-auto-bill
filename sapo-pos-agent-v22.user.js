@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Sapo POS - Agent theo target (v22.15)
+// @name         Sapo POS - Agent theo target (v22.16)
 // @namespace    http://tampermonkey.net/
-// @version      22.15.0
+// @version      22.16.0
 // @description  Lập giỏ tự nhiên theo target, mỗi mã dưới 5 món, kiểm tra lại trước khi thanh toán.
 // @author       You
 // @match        *://*.mysapo.net/admin/pos*
@@ -15,7 +15,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '22.15.0';
+    const VERSION = '22.16.0';
     const STORAGE = {
         running: 'sapo_is_running_v22',
         queue: 'sapo_auto_queue_v22',
@@ -53,6 +53,7 @@
         // Thêm hàng kiểu máy quét (SKU + Enter). Hỏng liên tiếp scanMaxMisses lần thì tắt cho lượt chạy này.
         scanAdd: true,
         scanCharMs: 8,
+        scanIdleMs: 200,
         scanWaitMs: 1500,
         scanMaxMisses: 3,
         verifyTolerance: 0,
@@ -842,6 +843,9 @@
         search.focus();
         setter.call(search, '');
         search.dispatchEvent(new Event('input', { bubbles: true }));
+        // POS chỉ coi là máy quét khi chuỗi phím bắt đầu sau một khoảng lặng:
+        // gõ ngay sau khi xóa ô thì POS chỉ tìm kiếm, Enter không thêm hàng.
+        await sleep(CFG.scanIdleMs);
         for (const ch of item.sku) {
             sendKey(search, 'keydown', ch); sendKey(search, 'keypress', ch);
             setter.call(search, search.value + ch);
