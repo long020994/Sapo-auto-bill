@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Sapo POS - Agent theo target (v22.10)
+// @name         Sapo POS - Agent theo target (v22.11)
 // @namespace    http://tampermonkey.net/
-// @version      22.10.0
+// @version      22.11.0
 // @description  Lập giỏ tự nhiên theo target, mỗi mã dưới 5 món, kiểm tra lại trước khi thanh toán.
 // @author       You
 // @match        *://*.mysapo.net/admin/pos*
@@ -15,7 +15,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '22.10.0';
+    const VERSION = '22.11.0';
     const STORAGE = {
         running: 'sapo_is_running_v22',
         queue: 'sapo_auto_queue_v22',
@@ -27,7 +27,9 @@
         // Khóa giữa các tab: chỉ một tab POS được chạy hàng đợi.
         lock: 'sapo_run_lock_v22',
         // Target không lập được giỏ: bỏ qua để chạy tiếp, lưu lại để xử lý sau.
-        failed: 'sapo_failed_targets_v22'
+        failed: 'sapo_failed_targets_v22',
+        // Số đo thời gian từng bước của các hóa đơn gần nhất.
+        timing: 'sapo_timing_v22'
     };
     const CFG = {
         // Quy tắc planning: mọi dòng hàng phải có quantity 1..4 (luôn dưới 5).
@@ -50,7 +52,13 @@
         // phải dài hơn mức đó để tab khác không cướp khóa khi tab này còn chạy.
         lockTtlMs: 90 * 1000,
         lockRenewMs: 5000,
-        fetchRetries: 3
+        fetchRetries: 3,
+        // Chu kỳ kiểm tra màn hình POS khi chờ (ms). Nhỏ hơn = phản ứng ngay khi POS xong.
+        pollMs: 50,
+        // Nghỉ ngắn giữa hai hóa đơn cho POS ổn định sau khi làm mới giỏ.
+        betweenInvoicesMs: 250,
+        // Giữ số đo thời gian của bao nhiêu hóa đơn gần nhất.
+        timingKeep: 50
     };
 
     const TAB_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
@@ -123,6 +131,44 @@
     function addFailed(target, reason) { setFailed([...getFailed(), { target, reason, at: Date.now() }]); }
     // Định dạng nghìn đồng giống ô nhập: 45000 -> "45", 45500 -> "45.5".
     function toThousandsText(value) { return String(Math.round(value) / 1000); }
+
+    // ---- Đo thời gian từng bước ----
+    // plan: lập giỏ · clear: dọn giỏ · search: gõ SKU + chọn gợi ý · row: chờ dòng vào giỏ
+    // qty: chỉnh số lượng · verify: chờ tổng tiền khớp · checkout: thanh toán + chờ giỏ mới
+    let activeTiming = null;
+    const msNow = () => globalThis.performance?.now?.() ?? Date.now();
+    async function timed(phase, fn) {
+        const started = msNow();
+        try { return await fn(); }
+        finally { if (activeTiming) activeTiming[phase] = (activeTiming[phase] || 0) + (msNow() - started); }
+    }
+    function getTimings() {
+        const list = readJson(STORAGE.timing, []);
+        return Array.isArray(list) ? list.filter(x => x && Number.isFinite(x.total)) : [];
+    }
+    function saveTiming() {
+        if (!activeTiming) return;
+        const record = { ...activeTiming, total: msNow() - activeTiming.startedAt, at: Date.now() };
+        delete record.startedAt;
+        activeTiming = null;
+        const sec = ms => `${((ms || 0) / 1000).toFixed(1)}s`;
+        console.log(`[Sapo Agent] Thời gian ${formatVnd(record.target)} (${record.items} món): tổng ${sec(record.total)} · lập giỏ ${sec(record.plan)} · tìm hàng ${sec(record.search)} · vào giỏ ${sec(record.row)} · số lượng ${sec(record.qty)} · kiểm tổng ${sec(record.verify)} · thanh toán ${sec(record.checkout)}`);
+        try { localStorage.setItem(STORAGE.timing, JSON.stringify([...getTimings(), record].slice(-CFG.timingKeep))); }
+        catch (_) {}
+    }
+    function timingSummaryHtml() {
+        const list = getTimings();
+        if (!list.length) return '';
+        const sum = key => list.reduce((acc, x) => acc + (x[key] || 0), 0);
+        const items = Math.max(1, sum('items'));
+        const perInvoice = key => (sum(key) / list.length / 1000).toFixed(1).replace('.', ',');
+        const perItem = key => (sum(key) / items / 1000).toFixed(1).replace('.', ',');
+        return `<div title="Số đo của ${list.length} hóa đơn gần nhất" style="margin-top:8px;font-size:10px;color:#666;line-height:1.45">
+            ⏱ ${list.length} hóa đơn gần nhất: <b>TB ${perInvoice('total')}s/hóa đơn</b> (${(items / list.length).toFixed(1).replace('.', ',')} món)<br>
+            Mỗi món: tìm hàng ${perItem('search')}s · vào giỏ ${perItem('row')}s · số lượng ${perItem('qty')}s · kiểm tổng ${perItem('verify')}s<br>
+            Mỗi hóa đơn: lập giỏ ${perInvoice('plan')}s · dọn giỏ ${perInvoice('clear')}s · thanh toán ${perInvoice('checkout')}s
+        </div>`;
+    }
 
     function readLock() {
         const lock = readJson(STORAGE.lock, null);
@@ -223,6 +269,7 @@
                 <button id="sapoRefresh" style="width:100%;padding:6px;margin-top:6px;border:1px solid #aaa;border-radius:5px;background:#fff;font-size:11px">LÀM MỚI DỮ LIỆU SẢN PHẨM</button>
             `}
             ${failedBlock}
+            ${timingSummaryHtml()}
             <div id="sapoAutoStatus" style="margin-top:8px;font-size:11px;text-align:center;font-weight:700"></div>`;
 
         panel.querySelector('#sapoStart')?.addEventListener('click', () => {
@@ -624,7 +671,7 @@
         el.click();
     }
 
-    async function waitFor(test, timeout, interval = 120) {
+    async function waitFor(test, timeout, interval = CFG.pollMs) {
         const started = Date.now();
         while (Date.now() - started < timeout) {
             try { const result = test(); if (result) return result; } catch (_) {}
@@ -902,7 +949,7 @@
             const changed = await waitFor(() => {
                 const next = readQuantity(row);
                 return next !== before ? next : null;
-            }, 1200, 80);
+            }, 1200);
             if (!changed) return false;
             current = Number(changed);
             if (current < 1 || current > CFG.maxQty || current !== before + direction) {
@@ -946,7 +993,7 @@
         return Boolean(await waitFor(() => {
             const total = getCartTotalUI();
             return total !== null && Math.abs(total - expected) <= CFG.verifyTolerance;
-        }, timeout, 180));
+        }, timeout));
     }
 
     async function addAndVerify(item, expectedTotal) {
@@ -955,14 +1002,14 @@
             throw new Error(`${item.sku || item.name} có số lượng kế hoạch không hợp lệ: ${item.qty}.`);
         }
         const oldRow = findCartRow(item);
-        if (!oldRow) await chooseSuggestion(item);
-        const row = await waitFor(() => findCartRow(item), CFG.waitCartMs);
+        if (!oldRow) await timed('search', () => chooseSuggestion(item));
+        const row = await timed('row', () => waitFor(() => findCartRow(item), CFG.waitCartMs));
         if (!row) throw new Error(`Đã bấm gợi ý nhưng không thấy ${item.sku || item.name} trong giỏ.`);
         // Idempotent: luôn đặt đúng số lượng trong kế hoạch, tuyệt đối không cộng
         // thêm vào quantity đang có. Điều này giữ mọi dòng trong khoảng 1..4.
         const desired = item.qty;
-        if (!(await setCartQuantity(row, desired))) throw new Error(`Không đặt được số lượng ${desired} cho ${item.sku || item.name}.`);
-        if (!(await verifyCartTotal(expectedTotal))) {
+        if (!(await timed('qty', () => setCartQuantity(row, desired)))) throw new Error(`Không đặt được số lượng ${desired} cho ${item.sku || item.name}.`);
+        if (!(await timed('verify', () => verifyCartTotal(expectedTotal)))) {
             throw new Error(`Tổng giỏ là ${formatVnd(getCartTotalUI())}, cần ${formatVnd(expectedTotal)} sau khi thêm ${item.sku || item.name}.`);
         }
     }
@@ -989,7 +1036,7 @@
                 const settled = await waitFor(() => {
                     const total = getCartTotalUI();
                     return total === null || total === 0 ? 'empty' : null;
-                }, 1500, 150);
+                }, 1500);
                 if (settled) return true;
                 throw new Error(`Giỏ còn ${formatVnd(getCartTotalUI())} nhưng agent không nhận ra dòng hàng nào để xóa (có thể là phí hoặc dòng tùy chỉnh). Hãy xóa tay rồi bấm TIẾP TỤC.`);
             }
@@ -1065,7 +1112,7 @@
                     paidInput.blur();
                 }
             }
-            const zeroed = await waitFor(() => readPaymentRemaining(dialog) === 0, 4000, 120);
+            const zeroed = await waitFor(() => readPaymentRemaining(dialog) === 0, 4000);
             if (!zeroed) throw new Error(`Khách còn phải trả ${formatVnd(readPaymentRemaining(dialog) || 0)}; chưa thể hoàn tất.`);
         }
 
@@ -1088,14 +1135,14 @@
             const panelClosed = await waitFor(() => {
                 const button = document.querySelector('#btnCompleteOrder');
                 return !button || !isVisible(button);
-            }, 15000, 200);
+            }, 15000);
             if (!panelClosed) throw new Error('Đã click Hoàn tất nhưng bảng thanh toán chưa đóng.');
 
             const cartReset = await waitFor(() => {
                 const total = getCartTotalUI();
                 // Không có nhãn tổng tiền (null) thì chỉ tin khi giỏ không còn dòng nào.
                 return total === 0 || (total === null && cartContainers().length === 0);
-            }, 10000, 250);
+            }, 10000);
             if (!cartReset) throw new Error('Bảng thanh toán đã đóng nhưng giỏ chưa được làm mới; chưa chuyển hóa đơn tiếp theo.');
             return true;
         } finally {
@@ -1108,9 +1155,9 @@
             throw new SkipTargetError(`Target không an toàn. Giá trị tối đa là ${formatVnd(CFG.maxTarget)}.`);
         }
 
+        activeTiming = { target, startedAt: msNow() };
         // Lập và khóa kế hoạch trước khi đụng vào giỏ hàng.
-        const products = await fetchLatestProducts();
-        const selected = await selectProducts(products, target);
+        const selected = await timed('plan', async () => selectProducts(await fetchLatestProducts(), target));
         if (!selected) throw new SkipTargetError(`Không tìm được tổ hợp đúng ${formatVnd(target)} với giới hạn ${CFG.maxQty}/món.`);
         const planned = selected.reduce((sum, x) => sum + x.salePrice * x.qty, 0);
         if (planned !== target) throw new SkipTargetError(`Lỗi nội bộ: tổ hợp ${formatVnd(planned)} khác target.`);
@@ -1120,9 +1167,9 @@
         const largestQty = Math.max(...selected.map(x => x.qty));
         const singleQtyLines = selected.filter(x => x.qty === 1).length;
         updateStatus(`Đã khóa giỏ tự nhiên: ${selected.length} mã, ${singleQtyLines} mã ×1, quantity lớn nhất ${largestQty}.`);
-        await sleep(350);
+        activeTiming.items = selected.length;
 
-        if (!(await clearCartUI())) throw new Error(`Không dọn sạch được giỏ; tổng còn ${formatVnd(getCartTotalUI())}.`);
+        if (!(await timed('clear', clearCartUI))) throw new Error(`Không dọn sạch được giỏ; tổng còn ${formatVnd(getCartTotalUI())}.`);
 
         let expected = 0;
         for (const item of selected) {
@@ -1130,9 +1177,10 @@
             expected += item.salePrice * item.qty;
             await addAndVerify(item, expected);
         }
-        if (!(await verifyCartTotal(target, 3500))) throw new Error(`Kiểm tra cuối thất bại: ${formatVnd(getCartTotalUI())} ≠ ${formatVnd(target)}.`);
-        await executeAutoCheckout(target);
+        if (!(await timed('finalCheck', () => verifyCartTotal(target, 3500)))) throw new Error(`Kiểm tra cuối thất bại: ${formatVnd(getCartTotalUI())} ≠ ${formatVnd(target)}.`);
+        await timed('checkout', () => executeAutoCheckout(target));
         if (CFG.autoCheckout) consumeCachedInventory(selected);
+        saveTiming();
     }
 
     async function startBulkLoop() {
@@ -1164,7 +1212,7 @@
                     // setQueue + clearPending chạy đồng bộ liền nhau nên không thể bị reload chen giữa.
                     setQueue(latest); clearPending();
                     updateStatus(`Hoàn tất hóa đơn ${formatVnd(target)}.`);
-                    renderUI(); await sleep(1200);
+                    renderUI(); await sleep(CFG.betweenInvoicesMs);
                 } catch (error) {
                     console.error('[Sapo Agent]', error);
                     if (error instanceof SkipTargetError) {
@@ -1175,7 +1223,7 @@
                         addFailed(target, error.message);
                         renderUI();
                         updateStatus(`Bỏ qua ${formatVnd(target)}: ${error.message}`, true);
-                        await sleep(800);
+                        await sleep(100);
                         continue;
                     }
                     setRunning(false);
