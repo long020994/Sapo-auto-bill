@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Sapo POS - Agent theo target (v22.14)
+// @name         Sapo POS - Agent theo target (v22.15)
 // @namespace    http://tampermonkey.net/
-// @version      22.14.0
+// @version      22.15.0
 // @description  Lập giỏ tự nhiên theo target, mỗi mã dưới 5 món, kiểm tra lại trước khi thanh toán.
 // @author       You
 // @match        *://*.mysapo.net/admin/pos*
@@ -15,7 +15,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '22.14.0';
+    const VERSION = '22.15.0';
     const STORAGE = {
         running: 'sapo_is_running_v22',
         queue: 'sapo_auto_queue_v22',
@@ -50,6 +50,11 @@
         plannerMaxWrites: 240000,
         waitSuggestionMs: 8000,
         waitCartMs: 9000,
+        // Thêm hàng kiểu máy quét (SKU + Enter). Hỏng liên tiếp scanMaxMisses lần thì tắt cho lượt chạy này.
+        scanAdd: true,
+        scanCharMs: 8,
+        scanWaitMs: 1500,
+        scanMaxMisses: 3,
         verifyTolerance: 0,
         autoCheckout: true,
         // Tab chạy nền có thể bị Chrome giảm timer xuống 1 lần/phút, nên TTL
@@ -818,6 +823,46 @@
         click(choices);
     }
 
+    // Bắt chước máy quét mã vạch: gõ cả SKU thật nhanh rồi Enter. Sapo POS thêm
+    // thẳng hàng vào giỏ mà không chờ danh sách gợi ý (~0,5s thay vì ~0,9s).
+    // Trả về true nếu dòng hàng đã vào giỏ; false thì dùng cách chọn gợi ý.
+    let scanMissStreak = 0;
+    function canScan(item) {
+        return CFG.scanAdd && scanMissStreak < CFG.scanMaxMisses && item.sku && /^[A-Za-z0-9._\/-]{1,40}$/.test(item.sku);
+    }
+    function sendKey(target, type, keyName) {
+        const isEnter = keyName === 'Enter';
+        const code = isEnter ? 13 : keyName.toUpperCase().charCodeAt(0);
+        target.dispatchEvent(new KeyboardEvent(type, { key: keyName, keyCode: code, which: code, bubbles: true, cancelable: true }));
+    }
+    async function scanAdd(item) {
+        const search = await waitFor(getSearchInput, 5000);
+        if (!search) throw new Error('Không tìm thấy ô tìm kiếm sản phẩm.');
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        search.focus();
+        setter.call(search, '');
+        search.dispatchEvent(new Event('input', { bubbles: true }));
+        for (const ch of item.sku) {
+            sendKey(search, 'keydown', ch); sendKey(search, 'keypress', ch);
+            setter.call(search, search.value + ch);
+            search.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: ch }));
+            sendKey(search, 'keyup', ch);
+            await sleep(CFG.scanCharMs);
+        }
+        sendKey(search, 'keydown', 'Enter'); sendKey(search, 'keypress', 'Enter'); sendKey(search, 'keyup', 'Enter');
+        const row = await waitFor(() => findCartRow(item), CFG.scanWaitMs);
+        if (row) { scanMissStreak = 0; return true; }
+        // Không vào giỏ (ví dụ mã không tồn tại, POS hiện "Thêm sản phẩm mới"):
+        // xóa ô tìm kiếm, đóng gợi ý, rồi để chooseSuggestion làm như cũ.
+        scanMissStreak++;
+        if (activeTiming) activeTiming.scanMiss = (activeTiming.scanMiss || 0) + 1;
+        console.warn(`[Sapo Agent] Quét ${item.sku} không vào giỏ; chuyển sang chọn gợi ý.`);
+        setNativeValue(search, '');
+        sendKey(search, 'keydown', 'Escape');
+        await sleep(100);
+        return false;
+    }
+
     function quantityInputIn(container) {
         const sapoInput = container.matches?.('.order-line-item-quantity')
             ? container.querySelector('input')
@@ -1060,7 +1105,12 @@
             throw new Error(`${item.sku || item.name} có số lượng kế hoạch không hợp lệ: ${item.qty}.`);
         }
         const oldRow = findCartRow(item);
-        if (!oldRow) await timed('search', () => chooseSuggestion(item));
+        if (!oldRow) {
+            await timed('search', async () => {
+                if (canScan(item) && await scanAdd(item)) return;
+                await chooseSuggestion(item);
+            });
+        }
         const row = await timed('row', () => waitFor(() => findCartRow(item), CFG.waitCartMs));
         if (!row) throw new Error(`Đã bấm gợi ý nhưng không thấy ${item.sku || item.name} trong giỏ.`);
         // Idempotent: luôn đặt đúng số lượng trong kế hoạch, tuyệt đối không cộng
