@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Sapo POS - Agent theo target (v22.13)
+// @name         Sapo POS - Agent theo target (v22.14)
 // @namespace    http://tampermonkey.net/
-// @version      22.13.0
+// @version      22.14.0
 // @description  Lập giỏ tự nhiên theo target, mỗi mã dưới 5 món, kiểm tra lại trước khi thanh toán.
 // @author       You
 // @match        *://*.mysapo.net/admin/pos*
@@ -15,7 +15,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '22.13.0';
+    const VERSION = '22.14.0';
     const STORAGE = {
         running: 'sapo_is_running_v22',
         queue: 'sapo_auto_queue_v22',
@@ -666,12 +666,12 @@
         return score;
     }
 
-    async function selectProducts(products, target) {
+    async function selectProducts(products, target, quiet = false) {
         const plannerStartedAt = globalThis.performance?.now?.() ?? Date.now();
         const valid = products.filter(p => Number.isInteger(p.salePrice) && p.salePrice > 0 && p.salePrice <= target);
         let best = null;
         for (let attempt = 0; attempt < CFG.selectAttempts; attempt++) {
-            updateStatus(`Đang tối ưu giỏ tự nhiên ${formatVnd(target)} (${attempt + 1}/${CFG.selectAttempts})…`);
+            if (!quiet) updateStatus(`Đang tối ưu giỏ tự nhiên ${formatVnd(target)} (${attempt + 1}/${CFG.selectAttempts})…`);
             const selected = await naturalBoundedKnapsack(buildCandidatePool(valid, target, attempt), target);
             if (selected?.length) {
                 const merged = new Map();
@@ -1153,7 +1153,7 @@
         return null;
     }
 
-    async function executeAutoCheckout(target) {
+    async function executeAutoCheckout(target, afterCompleteClick = null) {
         if (!CFG.autoCheckout) return true;
         if (!(await verifyCartTotal(target, 2500))) throw new Error('Tổng tiền thay đổi trước lúc thanh toán.');
         updateStatus('Đã khớp target; đang mở thanh toán…');
@@ -1205,6 +1205,8 @@
             setPending(target);
             updateStatus('Đang bấm Hoàn tất…');
             click(completeButton);
+            // Trong lúc Sapo lưu đơn (~1,4s), bắt đầu lập giỏ cho hóa đơn kế tiếp.
+            afterCompleteClick?.();
 
             const panelClosed = await waitFor(() => {
                 const button = document.querySelector('#btnCompleteOrder');
@@ -1224,14 +1226,46 @@
         }
     }
 
-    async function processTarget(target) {
-        if (!Number.isSafeInteger(target) || target <= 0 || target > CFG.maxTarget) {
+    function isSafeTarget(target) {
+        return Number.isSafeInteger(target) && target > 0 && target <= CFG.maxTarget;
+    }
+
+    // Lập giỏ trước cho target kế tiếp, coi các món của hóa đơn đang thanh toán là
+    // đã bán (để không chọn lại hàng vừa hết). Chỉ chạy trong bộ nhớ, không đụng
+    // vào giỏ POS. Nếu hóa đơn hiện tại lỗi, kết quả này bị bỏ đi.
+    function startPrePlan(target, soldItems) {
+        const sold = new Map();
+        for (const item of soldItems) sold.set(item.key, (sold.get(item.key) || 0) + item.qty);
+        const promise = (async () => {
+            try {
+                const products = applySold(await fetchLatestProducts(), sold);
+                return { selected: await selectProducts(products, target, true) };
+            } catch (error) {
+                return { selected: null, error };
+            }
+        })();
+        return { target, promise };
+    }
+
+    // prePlan: giỏ đã lập sẵn cho target này (hoặc null). nextTarget: target kế tiếp
+    // để lập sẵn trong lúc thanh toán. Trả về giỏ lập sẵn cho nextTarget (hoặc null).
+    async function processTarget(target, prePlan = null, nextTarget = null) {
+        if (!isSafeTarget(target)) {
             throw new SkipTargetError(`Target không an toàn. Giá trị tối đa là ${formatVnd(CFG.maxTarget)}.`);
         }
 
         activeTiming = { target, startedAt: msNow() };
         // Lập và khóa kế hoạch trước khi đụng vào giỏ hàng.
-        const selected = await timed('plan', async () => selectProducts(await fetchLatestProducts(), target));
+        const selected = await timed('plan', async () => {
+            if (prePlan && prePlan.target === target) {
+                const ready = await prePlan.promise;
+                if (ready.selected) return ready.selected;
+                // Lập sẵn chạy hết các lần thử mà không ra tổ hợp: không cần thử lại.
+                if (!ready.error) return null;
+                console.warn('[Sapo Agent] Lập giỏ trước bị lỗi; lập lại.', ready.error);
+            }
+            return selectProducts(await fetchLatestProducts(), target);
+        });
         if (!selected) throw new SkipTargetError(`Không tìm được tổ hợp đúng ${formatVnd(target)} với giới hạn ${CFG.maxQty}/món.`);
         const planned = selected.reduce((sum, x) => sum + x.salePrice * x.qty, 0);
         if (planned !== target) throw new SkipTargetError(`Lỗi nội bộ: tổ hợp ${formatVnd(planned)} khác target.`);
@@ -1252,9 +1286,14 @@
         if (!(await timed('finalCheck', () => verifyCartTotal(target)))) {
             throw new Error(`Tổng giỏ là ${formatVnd(getCartTotalUI())}, cần ${formatVnd(target)}. ${describeCartMismatch(selected)}.`);
         }
-        await timed('checkout', () => executeAutoCheckout(target));
+        let nextPlan = null;
+        const planNext = () => {
+            if (isSafeTarget(nextTarget) && isRunning()) nextPlan = startPrePlan(nextTarget, selected);
+        };
+        await timed('checkout', () => executeAutoCheckout(target, planNext));
         if (CFG.autoCheckout) consumeCachedInventory(selected);
         saveTiming();
+        return nextPlan;
     }
 
     async function startBulkLoop() {
@@ -1271,15 +1310,20 @@
                 return;
             }
             lockTimer = setInterval(renewLock, CFG.lockRenewMs);
+            // Giỏ lập sẵn cho target kế tiếp (chỉ trong bộ nhớ). Bỏ đi khi có lỗi.
+            let ahead = null;
             while (isRunning() && getQueue().length) {
                 if (!ownsLock()) { updateStatus('Một tab khác đã nhận quyền chạy; tab này dừng.', true); break; }
                 if (getPending()) { setRunning(false); renderUI(); updateStatus('Cần xác nhận hóa đơn đã bấm Hoàn tất trước khi chạy tiếp.', true); break; }
                 const queue = getQueue();
                 const queueLength = queue.length;
                 const target = Math.round(parseApiNumber(queue[0]));
+                const nextTarget = queue.length > 1 ? Math.round(parseApiNumber(queue[1])) : null;
+                const prePlan = ahead;
+                ahead = null;
                 renderUI();
                 try {
-                    await processTarget(target);
+                    ahead = await processTarget(target, prePlan, nextTarget);
                     const latest = getQueue();
                     // Chỉ shift khi hàng đợi chưa bị thay đổi trong lúc chạy.
                     if (latest.length === queueLength && Math.round(parseApiNumber(latest[0])) === target) latest.shift();
