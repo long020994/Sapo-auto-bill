@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Sapo POS - Agent theo target (v22.11)
+// @name         Sapo POS - Agent theo target (v22.12)
 // @namespace    http://tampermonkey.net/
-// @version      22.11.0
+// @version      22.12.0
 // @description  Lập giỏ tự nhiên theo target, mỗi mã dưới 5 món, kiểm tra lại trước khi thanh toán.
 // @author       You
 // @match        *://*.mysapo.net/admin/pos*
@@ -15,7 +15,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '22.11.0';
+    const VERSION = '22.12.0';
     const STORAGE = {
         running: 'sapo_is_running_v22',
         queue: 'sapo_auto_queue_v22',
@@ -39,7 +39,9 @@
         maxScaledTarget: 200000,
         cacheMs: 30 * 60 * 1000,
         pageSize: 250,
-        maxPages: 50,
+        // Đủ cho 50.000 sản phẩm; vòng tải tự dừng ở trang cuối. Phải tải hết để
+        // phát hiện SKU trùng với sản phẩm cũ (POS vẫn tìm thấy sản phẩm cũ).
+        maxPages: 200,
         selectAttempts: 3,
         candidatesPerAttempt: 140,
         plannerBudgetMs: 1600,
@@ -371,17 +373,26 @@
         catch (error) { console.warn('[Sapo Agent] Không cập nhật được tồn kho trong cache', error); }
     }
 
+    // Khóa dùng để tìm hàng trên POS: SKU nếu có, không thì tên.
+    function searchKey(item) { return item.sku ? `sku:${norm(item.sku)}` : `name:${norm(item.name)}`; }
+
     async function fetchLatestProducts(force = false) {
         if (!force) {
             const cache = readJson(STORAGE.products, null);
-            if (cache?.savedAt && Date.now() - cache.savedAt < CFG.cacheMs && Array.isArray(cache.items)) {
+            // Cache cũ (trước v22.12) chưa có danh sách SKU trùng: tải lại.
+            if (cache?.savedAt && Date.now() - cache.savedAt < CFG.cacheMs && Array.isArray(cache.items) && Array.isArray(cache.ambiguous)) {
+                const ambiguous = new Set(cache.ambiguous);
                 const items = cache.items.map(p => ({ ...p, salePrice: Math.round(parseApiNumber(p.salePrice)), costPrice: Math.round(parseApiNumber(p.costPrice)) }))
-                    .filter(p => p.key && p.query && p.salePrice > 0 && (p.inventory == null || parseApiNumber(p.inventory) > 0));
+                    .filter(p => p.key && p.query && p.salePrice > 0 && (p.inventory == null || parseApiNumber(p.inventory) > 0))
+                    .filter(p => !ambiguous.has(searchKey(p)));
                 if (items.length) { updateStatus(`Đã đọc ${items.length} mã hàng từ cache.`); return items; }
             }
         }
 
         const byKey = new Map();
+        // Đếm trên MỌI biến thể, kể cả hết hàng/giá 0: POS vẫn hiện chúng trong gợi ý,
+        // nên một SKU dùng chung cho nhiều sản phẩm sẽ không chọn đúng được.
+        const searchKeyOwners = new Map();
         let consecutiveEmpty = 0;
         for (let page = 1; page <= CFG.maxPages && consecutiveEmpty < 2; page++) {
             updateStatus(`Đang tải sản phẩm, trang ${page}…`);
@@ -409,17 +420,27 @@
                 const variants = Array.isArray(product.variants) && product.variants.length ? product.variants : [product];
                 for (const raw of variants) {
                     const item = normalizeVariant(raw, product);
+                    if (item.key && item.query) {
+                        const owners = searchKeyOwners.get(searchKey(item)) || new Set();
+                        owners.add(item.key);
+                        searchKeyOwners.set(searchKey(item), owners);
+                    }
                     if (item.key && item.query && item.salePrice > 0 && item.inventory > 0) byKey.set(item.key, item);
                 }
             }
             if (products.length < CFG.pageSize) break;
             await sleep(180);
         }
-        const items = [...byKey.values()];
+        const ambiguous = [...searchKeyOwners].filter(([, owners]) => owners.size > 1).map(([key]) => key);
+        const ambiguousSet = new Set(ambiguous);
+        const items = [...byKey.values()].filter(p => !ambiguousSet.has(searchKey(p)));
+        if (ambiguous.length) {
+            console.warn(`[Sapo Agent] Bỏ qua ${ambiguous.length} mã tìm kiếm dùng chung cho nhiều sản phẩm (POS không phân biệt được):`, ambiguous);
+        }
         if (!items.length) throw new Error('API không trả về sản phẩm có giá bán hợp lệ.');
-        try { localStorage.setItem(STORAGE.products, JSON.stringify({ savedAt: Date.now(), items })); }
+        try { localStorage.setItem(STORAGE.products, JSON.stringify({ savedAt: Date.now(), items, ambiguous })); }
         catch (error) { console.warn('[Sapo Agent] Không lưu được cache', error); }
-        updateStatus(`Đã tải ${items.length} mã hàng hợp lệ.`);
+        updateStatus(`Đã tải ${items.length} mã hàng hợp lệ${ambiguous.length ? `; bỏ qua ${ambiguous.length} mã bị trùng` : ''}.`);
         return items;
     }
 
@@ -738,7 +759,8 @@
         if (item.sku && containsSku(el, item.sku)) score += 100;
         if (name && value === name) score += 45;
         else if (name && value.includes(name)) score += 20;
-        if (item.salePrice && parseVndText(text) === item.salePrice) score += 15;
+        // Giá có thể không phải số cuối cùng (sau nó còn tồn kho...): so với mọi số trong dòng.
+        if (item.salePrice && (String(text).match(/\d[\d.,]*/g) || []).some(x => Number(x.replace(/\D/g, '')) === item.salePrice)) score += 15;
         return score;
     }
 
