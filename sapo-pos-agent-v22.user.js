@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         Sapo POS - Agent theo target (v22.16)
+// @name         Sapo POS - Agent theo target (v22.17)
 // @namespace    http://tampermonkey.net/
-// @version      22.16.0
+// @version      22.17.0
 // @description  Lập giỏ tự nhiên theo target, mỗi mã dưới 5 món, kiểm tra lại trước khi thanh toán.
 // @author       You
 // @match        *://*.mysapo.net/admin/pos*
@@ -15,7 +15,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '22.16.0';
+    const VERSION = '22.17.0';
     const STORAGE = {
         running: 'sapo_is_running_v22',
         queue: 'sapo_auto_queue_v22',
@@ -358,6 +358,7 @@
             name,
             sku,
             query: sku || name,
+            barcode: String(raw.barcode ?? '').trim(),
             salePrice,
             costPrice,
             inventory,
@@ -409,8 +410,8 @@
         }
         if (!force) {
             const cache = readJson(STORAGE.products, null);
-            // Cache cũ (trước v22.12) chưa có danh sách SKU trùng: tải lại.
-            if (cache?.savedAt && Date.now() - cache.savedAt < CFG.cacheMs && Array.isArray(cache.items) && Array.isArray(cache.ambiguous)) {
+            // Cache cũ (trước v22.17) chưa có danh sách SKU trùng hoặc thông tin mã quét: tải lại.
+            if (cache?.savedAt && Date.now() - cache.savedAt < CFG.cacheMs && Array.isArray(cache.items) && Array.isArray(cache.ambiguous) && cache.scanCodes === true) {
                 const ambiguous = new Set(cache.ambiguous);
                 const stored = readJson(STORAGE.sold, null);
                 const sold = new Map(stored?.savedAt === cache.savedAt && stored.sold ? Object.entries(stored.sold) : []);
@@ -429,6 +430,17 @@
         // Đếm trên MỌI biến thể, kể cả hết hàng/giá 0: POS vẫn hiện chúng trong gợi ý,
         // nên một SKU dùng chung cho nhiều sản phẩm sẽ không chọn đúng được.
         const searchKeyOwners = new Map();
+        // Máy quét tra theo barcode (và có thể cả SKU). Một mã chỉ được quét khi nó
+        // vừa là SKU vừa là barcode của đúng một biến thể, không trùng với SKU hay
+        // barcode của biến thể nào khác.
+        const codeOwners = new Map();
+        const addCodeOwner = (code, key) => {
+            const c = String(code || '').trim().toLowerCase();
+            if (!c) return;
+            const owners = codeOwners.get(c) || new Set();
+            owners.add(key);
+            codeOwners.set(c, owners);
+        };
         let consecutiveEmpty = 0;
         for (let page = 1; page <= CFG.maxPages && consecutiveEmpty < 2; page++) {
             updateStatus(`Đang tải sản phẩm, trang ${page}…`);
@@ -460,6 +472,8 @@
                         const owners = searchKeyOwners.get(searchKey(item)) || new Set();
                         owners.add(item.key);
                         searchKeyOwners.set(searchKey(item), owners);
+                        addCodeOwner(item.sku, item.key);
+                        addCodeOwner(item.barcode, item.key);
                     }
                     if (item.key && item.query && item.salePrice > 0 && item.inventory > 0) byKey.set(item.key, item);
                 }
@@ -470,6 +484,12 @@
         const ambiguous = [...searchKeyOwners].filter(([, owners]) => owners.size > 1).map(([key]) => key);
         const ambiguousSet = new Set(ambiguous);
         const items = [...byKey.values()].filter(p => !ambiguousSet.has(searchKey(p)));
+        for (const item of items) {
+            const code = item.sku.toLowerCase();
+            item.scannable = !!code && item.barcode.toLowerCase() === code && codeOwners.get(code)?.size === 1;
+        }
+        const scannable = items.filter(p => p.scannable).length;
+        console.info(`[Sapo Agent] ${scannable}/${items.length} mã quét được (barcode trùng SKU và không trùng mã khác).`);
         if (ambiguous.length) {
             console.warn(`[Sapo Agent] Bỏ qua ${ambiguous.length} mã tìm kiếm dùng chung cho nhiều sản phẩm (POS không phân biệt được):`, ambiguous);
         }
@@ -477,7 +497,7 @@
         const savedAt = Date.now();
         memProducts = { savedAt, items };
         localStorage.removeItem(STORAGE.sold);
-        try { localStorage.setItem(STORAGE.products, JSON.stringify({ savedAt, items, ambiguous })); }
+        try { localStorage.setItem(STORAGE.products, JSON.stringify({ savedAt, items, ambiguous, scanCodes: true })); }
         catch (error) { console.warn('[Sapo Agent] Không lưu được cache', error); }
         updateStatus(`Đã tải ${items.length} mã hàng hợp lệ${ambiguous.length ? `; bỏ qua ${ambiguous.length} mã bị trùng` : ''}.`);
         return items;
@@ -829,7 +849,7 @@
     // Trả về true nếu dòng hàng đã vào giỏ; false thì dùng cách chọn gợi ý.
     let scanMissStreak = 0;
     function canScan(item) {
-        return CFG.scanAdd && scanMissStreak < CFG.scanMaxMisses && item.sku && /^[A-Za-z0-9._\/-]{1,40}$/.test(item.sku);
+        return CFG.scanAdd && scanMissStreak < CFG.scanMaxMisses && item.scannable === true && /^[A-Za-z0-9._\/-]{1,40}$/.test(item.sku);
     }
     function sendKey(target, type, keyName) {
         const isEnter = keyName === 'Enter';
